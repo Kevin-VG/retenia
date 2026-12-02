@@ -110,3 +110,85 @@ def test_historial_guardar_buscar_eliminar(servicio, historial):
     historial.actualizar_notas(rid, "seguimiento")
     assert historial.obtener(rid).notas == "seguimiento"
     assert historial.eliminar([rid]) == 1 and historial.contar() == 5
+
+
+def test_historial_escaneos_separados_y_eliminacion(servicio, historial):
+    r = servicio.evaluar(servicio.perfiles["riesgo"])
+    historial.guardar_lote(
+        [{"estudiante_id": f"A-{i}", "probabilidad": 0.8, "semaforo": "Rojo", "umbral": 0.4, "perfil": r.perfil}
+         for i in range(3)],
+        archivo="cohorte_marzo.xlsx",
+    )
+    historial.guardar_lote(
+        [{"estudiante_id": f"B-{i}", "probabilidad": 0.1, "semaforo": "Verde", "umbral": 0.4, "perfil": r.perfil}
+         for i in range(2)],
+        archivo="cohorte_abril.csv",
+    )
+
+    escaneos = historial.listar_escaneos()
+    assert len(escaneos) == 2
+    por_archivo = {e.archivo: e for e in escaneos}
+    assert por_archivo["cohorte_marzo.xlsx"].total == 3 and por_archivo["cohorte_marzo.xlsx"].rojos == 3
+    assert por_archivo["cohorte_abril.csv"].total == 2 and por_archivo["cohorte_abril.csv"].verdes == 2
+
+    solo_marzo = historial.buscar(escaneo_id=por_archivo["cohorte_marzo.xlsx"].id)
+    assert len(solo_marzo) == 3
+    assert {x.archivo for x in solo_marzo} == {"cohorte_marzo.xlsx"}
+    assert len({x.fecha for x in solo_marzo}) == 1  # misma marca de tiempo para todo el escaneo
+
+    # Búsqueda por nombre de archivo
+    assert len(historial.buscar("cohorte_abril")) == 2
+
+    # Eliminar un escaneo completo deja el otro intacto
+    assert historial.eliminar_escaneo(por_archivo["cohorte_marzo.xlsx"].id) == 3
+    restantes = historial.listar_escaneos()
+    assert len(restantes) == 1 and restantes[0].archivo == "cohorte_abril.csv"
+
+
+def test_historial_migracion_legada(servicio, tmp_path):
+    import json
+    import sqlite3
+    from app.services.historial import Historial
+
+    ruta = tmp_path / "legado.db"
+    r = servicio.evaluar(servicio.perfiles["riesgo"])
+    perfil_json = json.dumps({k: float(v) for k, v in r.perfil.items()})
+    with sqlite3.connect(ruta) as con:
+        con.executescript("""
+        CREATE TABLE evaluaciones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fecha TEXT NOT NULL,
+            estudiante_id TEXT NOT NULL DEFAULT '',
+            nombre TEXT NOT NULL DEFAULT '',
+            origen TEXT NOT NULL,
+            probabilidad REAL NOT NULL,
+            semaforo TEXT NOT NULL,
+            umbral REAL NOT NULL,
+            perfil_json TEXT NOT NULL,
+            entradas_json TEXT NOT NULL,
+            notas TEXT NOT NULL DEFAULT '',
+            app_version TEXT NOT NULL
+        );
+        """)
+        con.executemany(
+            "INSERT INTO evaluaciones (fecha, estudiante_id, nombre, origen, probabilidad, semaforo, "
+            "umbral, perfil_json, entradas_json, notas, app_version) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("2026-10-01T10:00:01", "E1", "", "lote", 0.8, "Rojo", 0.4, perfil_json, perfil_json,
+                 "Archivo: primero.xlsx", "1.0.0"),
+                ("2026-10-01T10:00:02", "E2", "", "lote", 0.2, "Verde", 0.4, perfil_json, perfil_json,
+                 "Archivo: primero.xlsx · Aviso: dato raro", "1.0.0"),
+                ("2026-10-02T11:30:00", "E3", "", "lote", 0.5, "Amarillo", 0.4, perfil_json, perfil_json,
+                 "Archivo: segundo.csv", "1.0.0"),
+            ],
+        )
+
+    h = Historial(ruta)
+    escaneos = h.listar_escaneos()
+    assert len(escaneos) == 2
+    por_archivo = {e.archivo: e for e in escaneos}
+    assert por_archivo["primero.xlsx"].total == 2
+    assert por_archivo["segundo.csv"].total == 1
+    regs = h.buscar(escaneo_id=por_archivo["primero.xlsx"].id)
+    assert any(reg.notas == "Aviso: dato raro" for reg in regs)
+    assert all(reg.archivo == "primero.xlsx" for reg in regs)

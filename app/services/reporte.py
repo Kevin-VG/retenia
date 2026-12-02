@@ -1,4 +1,5 @@
 """Ficha del estudiante: HTML (vista previa) y PDF (QTextDocument + QPdfWriter)."""
+import re
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -157,3 +158,63 @@ def exportar_pdf(html: str, ruta: Path) -> Path:
     doc.setHtml(html)
     doc.print_(writer)
     return ruta
+
+
+def nombre_archivo_ficha(estudiante_id: str, fecha: str | None = None) -> str:
+    fecha = (fecha or datetime.now().isoformat(timespec="seconds"))[:10]
+    seguro = re.sub(r"[^A-Za-z0-9_-]+", "_", str(estudiante_id or "").strip()) or "estudiante"
+    return f"ficha_{seguro}_{fecha}.pdf"
+
+
+def _ruta_unica(carpeta: Path, nombre: str, usadas: set[str]) -> Path:
+    stem = Path(nombre).stem
+    sufijo = Path(nombre).suffix or ".pdf"
+    candidato = f"{stem}{sufijo}"
+    indice = 2
+    while candidato.lower() in usadas or (carpeta / candidato).exists():
+        candidato = f"{stem}_{indice}{sufijo}"
+        indice += 1
+    usadas.add(candidato.lower())
+    return carpeta / candidato
+
+
+def exportar_fichas_carpeta(elementos: list[dict], carpeta: Path, servicio, prefs: dict,
+                            al_progresar=None) -> list[Path]:
+    """Exporta múltiples fichas PDF en `carpeta` sin sobrescribir nombres repetidos.
+
+    Cada elemento puede incluir `resultado` (ResultadoIndividual) o bien `perfil`/`entradas` + `umbral`,
+    además de `estudiante_id`, `nombre`, `fecha` y `notas`.
+    Si `al_progresar(hechas, total, estudiante_id)` devuelve False, se detiene la exportación.
+    """
+    carpeta = Path(carpeta)
+    carpeta.mkdir(parents=True, exist_ok=True)
+    generadas: list[Path] = []
+    usadas: set[str] = set()
+    total = len(elementos)
+
+    for idx, elem in enumerate(elementos):
+        est_id = str(elem.get("estudiante_id") or "")
+        if al_progresar is not None and al_progresar(idx, total, est_id) is False:
+            break
+        resultado = elem.get("resultado")
+        if resultado is None:
+            umbral = elem.get("umbral")
+            if elem.get("origen") == "individual" and elem.get("entradas"):
+                resultado = servicio.evaluar(elem["entradas"], umbral=umbral)
+            else:
+                resultado = servicio.explicar(elem["perfil"], umbral=umbral)
+        html = ficha_html(
+            resultado, servicio.medianas,
+            estudiante_id=est_id,
+            nombre=str(elem.get("nombre") or ""),
+            fecha=elem.get("fecha"),
+            notas=str(elem.get("notas") or ""),
+            **prefs,
+        )
+        ruta = _ruta_unica(carpeta, nombre_archivo_ficha(est_id, elem.get("fecha")), usadas)
+        exportar_pdf(html, ruta)
+        generadas.append(ruta)
+
+    if al_progresar is not None and len(generadas) == total:
+        al_progresar(total, total, "")
+    return generadas

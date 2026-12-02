@@ -1,23 +1,15 @@
-"""Vista previa de la ficha del estudiante y exportación a PDF."""
-import re
-from datetime import datetime
+"""Vista previa de la ficha del estudiante y exportación a PDF (individual y masiva)."""
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox,
-    QPlainTextEdit, QPushButton, QTextBrowser, QVBoxLayout,
+    QApplication, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox,
+    QPlainTextEdit, QProgressDialog, QPushButton, QTextBrowser, QVBoxLayout,
 )
 
 from app.services import preferencias
-from app.services.reporte import exportar_pdf, ficha_html
-
-
-def nombre_archivo_ficha(estudiante_id: str, fecha: str | None = None) -> str:
-    fecha = (fecha or datetime.now().isoformat(timespec="seconds"))[:10]
-    seguro = re.sub(r"[^A-Za-z0-9_-]+", "_", estudiante_id.strip()) or "estudiante"
-    return f"ficha_{seguro}_{fecha}.pdf"
+from app.services.reporte import exportar_fichas_carpeta, exportar_pdf, ficha_html, nombre_archivo_ficha
 
 
 def guardar_pdf_interactivo(parent, html: str, estudiante_id: str, fecha: str | None = None) -> Path | None:
@@ -40,6 +32,90 @@ def guardar_pdf_interactivo(parent, html: str, estudiante_id: str, fecha: str | 
     if respuesta == QMessageBox.StandardButton.Open:
         QDesktopServices.openUrl(QUrl.fromLocalFile(ruta))
     return Path(ruta)
+
+
+def exportar_fichas_interactivo(parent, servicio, elementos: list[dict],
+                                titulo: str = "Descargar fichas PDF") -> list[Path]:
+    """Exporta 1 o varias fichas PDF.
+
+    - Con 1 estudiante: abre el diálogo de guardado directo para un PDF.
+    - Con 2 o más: pide una carpeta destino y genera un PDF por estudiante con barra de progreso.
+    """
+    if not elementos:
+        QMessageBox.information(parent, "Sin estudiantes", "No hay fichas para descargar.")
+        return []
+
+    prefs = preferencias.cargar()
+    if len(elementos) == 1:
+        elem = elementos[0]
+        resultado = elem.get("resultado")
+        if resultado is None:
+            umbral = elem.get("umbral")
+            if elem.get("origen") == "individual" and elem.get("entradas"):
+                resultado = servicio.evaluar(elem["entradas"], umbral=umbral)
+            else:
+                resultado = servicio.explicar(elem["perfil"], umbral=umbral)
+        html = ficha_html(
+            resultado, servicio.medianas,
+            estudiante_id=str(elem.get("estudiante_id") or ""),
+            nombre=str(elem.get("nombre") or ""),
+            fecha=elem.get("fecha"),
+            notas=str(elem.get("notas") or ""),
+            **prefs,
+        )
+        ruta = guardar_pdf_interactivo(parent, html, str(elem.get("estudiante_id") or ""), elem.get("fecha"))
+        return [ruta] if ruta else []
+
+    carpeta = QFileDialog.getExistingDirectory(
+        parent, f"{titulo} — elegir carpeta ({len(elementos):,} fichas)", str(Path.home() / "Documents"),
+    )
+    if not carpeta:
+        return []
+
+    progreso = QProgressDialog("Generando fichas PDF…", "Cancelar", 0, len(elementos), parent)
+    progreso.setWindowTitle(titulo)
+    progreso.setWindowModality(Qt.WindowModality.WindowModal)
+    progreso.setMinimumDuration(0)
+    progreso.setValue(0)
+
+    def _progresar(hechas: int, total: int, est_id: str) -> bool:
+        if progreso.wasCanceled():
+            return False
+        progreso.setValue(hechas)
+        if hechas < total:
+            etiqueta = f" ({est_id})" if est_id else ""
+            progreso.setLabelText(f"Generando ficha {hechas + 1:,} de {total:,}{etiqueta}…")
+        QApplication.processEvents()
+        return not progreso.wasCanceled()
+
+    try:
+        rutas_generadas = exportar_fichas_carpeta(
+            elementos, Path(carpeta), servicio, prefs, al_progresar=_progresar,
+        )
+    except OSError as e:
+        progreso.close()
+        QMessageBox.critical(parent, "No se pudieron exportar las fichas",
+                             f"Error al escribir los archivos PDF:\n{e}")
+        return []
+    finally:
+        progreso.close()
+
+    if not rutas_generadas:
+        return []
+
+    cancelado = len(rutas_generadas) < len(elementos)
+    resumen = (
+        f"Se canceló la descarga. Se guardaron {len(rutas_generadas):,} de {len(elementos):,} fichas PDF en:\n{carpeta}"
+        if cancelado else
+        f"Se guardaron {len(rutas_generadas):,} fichas PDF en:\n{carpeta}"
+    )
+    respuesta = QMessageBox.information(
+        parent, "Fichas descargadas", f"{resumen}\n\n¿Abrir la carpeta ahora?",
+        QMessageBox.StandardButton.Open | QMessageBox.StandardButton.Close,
+    )
+    if respuesta == QMessageBox.StandardButton.Open:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(carpeta))
+    return rutas_generadas
 
 
 class DialogoFicha(QDialog):

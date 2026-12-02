@@ -6,7 +6,7 @@ import pandas as pd
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QTableView, QTabWidget, QVBoxLayout, QWidget,
+    QLineEdit, QMenu, QMessageBox, QPushButton, QTableView, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from app.core import scoring
@@ -14,7 +14,7 @@ from app.core.validacion import ADVERTENCIA, ERROR, ErrorArchivo
 from app.core.variables import ALL_FEATURE_COLS, COL_CARRERA, COL_ID, COLUMNAS_PLANTILLA, describir_valor
 from app.services.plantilla import crear_plantilla_excel, encabezado, valor_plantilla
 from app.services.reporte import fecha_legible
-from app.ui.dialogo_ficha import DialogoFicha
+from app.ui.dialogo_ficha import DialogoFicha, exportar_fichas_interactivo
 from app.ui.widgets import (
     COLOR_ESTADO, COLOR_NIVEL, NOMBRE_ESTADO, FiltroTabla, ModeloTabla, Tarjeta, TarjetaKPI, porcentaje,
     semaforo_texto, titulo_seccion,
@@ -27,13 +27,16 @@ FILTROS_NIVEL = (("Todos los niveles", None), ("Riesgo alto", "Rojo"), ("Riesgo 
                  ("Riesgo bajo", "Verde"))
 
 
-def _tabla(modelo, proxy) -> QTableView:
+def _tabla(modelo, proxy, seleccion_multiple: bool = False) -> QTableView:
     tabla = QTableView()
     tabla.setModel(proxy)
     proxy.setSourceModel(modelo)
     tabla.setSortingEnabled(True)
     tabla.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-    tabla.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    tabla.setSelectionMode(
+        QAbstractItemView.SelectionMode.ExtendedSelection if seleccion_multiple
+        else QAbstractItemView.SelectionMode.SingleSelection
+    )
     tabla.setAlternatingRowColors(True)
     tabla.verticalHeader().hide()
     tabla.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -157,7 +160,7 @@ class VistaLote(QWidget):
         self.filtro_semaforo = QComboBox()
         for texto, valor in FILTROS_NIVEL:
             self.filtro_semaforo.addItem(texto, valor)
-        ayuda = QLabel("Doble clic en una fila para ver la ficha completa.")
+        ayuda = QLabel("Doble clic para ver una ficha. Ctrl o Shift para seleccionar varias filas.")
         ayuda.setObjectName("leyenda")
         filtros.addWidget(self.buscar, 2)
         filtros.addWidget(self.filtro_semaforo, 1)
@@ -179,13 +182,20 @@ class VistaLote(QWidget):
         self.proxy = FiltroTabla([COL_ID])
         self.buscar.textChanged.connect(self.proxy.set_texto)
         self.filtro_semaforo.currentIndexChanged.connect(self._filtro_cambiado)
-        self.tabla = _tabla(self.modelo, self.proxy)
+        self.tabla = _tabla(self.modelo, self.proxy, seleccion_multiple=True)
         self.tabla.doubleClicked.connect(self.ver_ficha)
         lay.addWidget(self.tabla, 1)
 
         acciones = QHBoxLayout()
         ficha = QPushButton("Ver ficha")
         ficha.clicked.connect(self.ver_ficha)
+        self.btn_fichas = QPushButton("Descargar fichas PDF ▾")
+        self.btn_fichas.setToolTip("Descarga las fichas seleccionadas o todas las mostradas en una carpeta")
+        self.menu_fichas = QMenu(self)
+        self.act_fichas_sel = self.menu_fichas.addAction("Seleccionadas…", self.descargar_fichas_seleccionadas)
+        self.act_fichas_todas = self.menu_fichas.addAction("Todas las mostradas…", self.descargar_fichas_todas)
+        self.menu_fichas.aboutToShow.connect(self._actualizar_menu_fichas)
+        self.btn_fichas.setMenu(self.menu_fichas)
         exp_xlsx = QPushButton("Exportar Excel…")
         exp_xlsx.setToolTip("Resultados y, si los hay, los problemas detectados")
         exp_xlsx.clicked.connect(lambda: self.exportar("xlsx"))
@@ -195,6 +205,7 @@ class VistaLote(QWidget):
         self.btn_historial.setObjectName("primario")
         self.btn_historial.clicked.connect(self.guardar_historial)
         acciones.addWidget(ficha)
+        acciones.addWidget(self.btn_fichas)
         acciones.addStretch()
         acciones.addWidget(exp_xlsx)
         acciones.addWidget(exp_csv)
@@ -371,11 +382,64 @@ class VistaLote(QWidget):
         self.contenido.show()
 
     # ------------------------------------------------------------------ acciones
+    def _filas_seleccionadas(self) -> list[int]:
+        if not self.tabla.selectionModel():
+            return []
+        return [self.proxy.mapToSource(idx).row() for idx in self.tabla.selectionModel().selectedRows()]
+
+    def _filas_visibles(self) -> list[int]:
+        return [self.proxy.mapToSource(self.proxy.index(r, 0)).row() for r in range(self.proxy.rowCount())]
+
     def _fila_seleccionada(self):
-        indices = self.tabla.selectionModel().selectedRows() if self.tabla.selectionModel() else []
-        if not indices:
-            return None
-        return self.proxy.mapToSource(indices[0]).row()
+        filas = self._filas_seleccionadas()
+        return filas[0] if filas else None
+
+    def _actualizar_menu_fichas(self) -> None:
+        n_sel = len(self._filas_seleccionadas())
+        n_vis = self.proxy.rowCount()
+        self.act_fichas_sel.setText(f"Fichas seleccionadas ({n_sel:,})…")
+        self.act_fichas_sel.setEnabled(n_sel > 0)
+        self.act_fichas_todas.setText(f"Todas las mostradas ({n_vis:,})…")
+        self.act_fichas_todas.setEnabled(n_vis > 0)
+
+    def _elementos_ficha(self, filas: list[int]) -> list[dict]:
+        if self.lote is None or not filas:
+            return []
+        res = self.lote.resultado
+        umbral = self.servicio.umbral
+        elementos = []
+        for fila in filas:
+            datos = res.iloc[fila]
+            aviso = str(datos["Avisos"] or "").strip()
+            elementos.append({
+                "estudiante_id": str(datos[COL_ID]),
+                "nombre": "",
+                "fecha": None,
+                "notas": f"Aviso: {aviso}" if aviso else "",
+                "perfil": datos[ALL_FEATURE_COLS].to_dict(),
+                "umbral": umbral,
+                "origen": "lote",
+            })
+        return elementos
+
+    def descargar_fichas_seleccionadas(self) -> list[Path]:
+        filas = self._filas_seleccionadas()
+        if not filas:
+            QMessageBox.information(self, "Selecciona estudiantes",
+                                    "Selecciona una o más filas de la tabla (usa Ctrl o Shift).")
+            return []
+        return exportar_fichas_interactivo(
+            self, self.servicio, self._elementos_ficha(filas), "Descargar fichas seleccionadas",
+        )
+
+    def descargar_fichas_todas(self) -> list[Path]:
+        filas = self._filas_visibles()
+        if not filas:
+            QMessageBox.information(self, "Sin resultados", "No hay estudiantes mostrados para descargar.")
+            return []
+        return exportar_fichas_interactivo(
+            self, self.servicio, self._elementos_ficha(filas), "Descargar fichas en masivo",
+        )
 
     def ver_ficha(self, *_):
         fila = self._fila_seleccionada()
@@ -465,11 +529,11 @@ class VistaLote(QWidget):
         perfiles = res[ALL_FEATURE_COLS].to_dict("records")
         filas = [
             {"estudiante_id": str(i), "probabilidad": p, "semaforo": s, "umbral": umbral,
-             "perfil": perfil, "notas": f"Archivo: {self.archivo.name}" + (f" · Aviso: {a}" if a else "")}
+             "perfil": perfil, "archivo": self.archivo.name, "notas": f"Aviso: {a}" if a else ""}
             for i, p, s, a, perfil in zip(res[COL_ID], res["Prob. Deserción"], res["Semáforo"],
                                           res["Avisos"], perfiles)
         ]
-        n = self.historial.guardar_lote(filas)
+        n = self.historial.guardar_lote(filas, archivo=self.archivo.name)
         self.guardado = True
         self.btn_historial.setEnabled(False)
         self.btn_historial.setText(f"Guardado ✓ ({n:,})")
